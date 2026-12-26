@@ -7,6 +7,11 @@
 // As pastas dos modelos estão descritas em synth.mjs; elas não vão para o jogo.
 // Lê as falas de game/voice/lines-index.js e as vozes de game/voice/cast.js.
 // Só grava o que falta (a chave é o hash de "voz|fala"); --clean apaga o que sobrou.
+// --redo figurino,bora  grava de novo estas falas da introdução (id em script.js).
+// --redo npc  grava de novo TODAS as falas de NPCs e amigos; --who m1,bia limita às vozes
+// citadas (faça em lotes). Interrompeu? Rode igual: continua de onde parou (--tmp guarda).
+// Uma fala da introdução pode ter `say` (como se pronuncia) e `tone` { speed, pitch }
+// (multiplica a velocidade, soma ao tom): gritos, frases corridas.
 // Saída: sounds/voices/npc/<voz>/<hash>.mp3 + index.json  ·  sounds/voices/intro/
 // O MP3 é feito pelo codificador do próprio Windows (wav2mp3.ps1).
 // =============================================================================
@@ -39,11 +44,21 @@ const INTRO = path.join(ROOT, 'sounds/voices/intro');
 const TMP = arg('tmp', path.join(os.tmpdir(), 'backrooms-vozes'));
 const readJson = (f) => (fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : {});
 
+/** Silêncio no fim do WAV: o codificador do Windows joga fora os últimos ~0,08 s. */
+const TAIL = 0.14;
+const REDO = new Set(String(arg('redo', '')).split(',').filter(Boolean));
+
+const WHO = new Set(String(arg('who', '')).split(',').filter(Boolean));
+
 function todo() {
-  const list = allLines().map(([who, text]) => ({ set: 'npc', who, text, voice: VOICES[who] }));
+  const again = REDO.has('npc');
+  const list = allLines().map(([who, text]) => ({ set: 'npc', who, text, voice: VOICES[who], redo: again && (!WHO.size || WHO.has(who)) }));
   const old = readJson(path.join(INTRO, 'index.json'));
   for (const l of [...(intro.PROLOGUE || []), ...intro.LINES, ...intro.ARRIVAL]) {
-    if (!old[voiceKey(l.who, l.text)]) list.push({ set: 'intro', who: l.who, text: l.text, voice: l.who === 'fita' ? { ...VOICES.nando, speed: 0.9, pitch: -0.9 } : VOICES[l.who] });
+    const redo = REDO.has(l.id);
+    if (old[voiceKey(l.who, l.text)] && !redo) continue;
+    const v = l.who === 'fita' ? { ...VOICES.nando, speed: 0.9, pitch: -0.9 } : VOICES[l.who];
+    list.push({ set: 'intro', redo, who: l.who, text: l.text, say: l.say, voice: { ...v, speed: (v.speed || 1) * (l.tone?.speed || 1), pitch: (v.pitch || 0) + (l.tone?.pitch || 0) } });
   }
   for (const l of list) l.key = voiceKey(l.who, l.text);
   // Piper (rápido) primeiro; depois as curtas: dá para testar enquanto o resto sai
@@ -59,7 +74,7 @@ async function worker() {
   if (back) list = [...list.filter((l) => l.voice.engine === back), ...list.filter((l) => l.voice.engine !== back)];
   for (const l of list) {
     const wav = path.join(TMP, `${l.set}_${l.who}_${l.key}.wav`);
-    if (fs.existsSync(mp3Of(l)) || fs.existsSync(wav)) continue;
+    if ((fs.existsSync(mp3Of(l)) && !l.redo) || fs.existsSync(wav) || fs.existsSync(`${wav}.done`)) continue;
     let lock;
     try {
       lock = fs.openSync(`${wav}.lock`, 'wx'); // outro processo já pegou esta
@@ -68,9 +83,11 @@ async function worker() {
     }
     fs.closeSync(lock);
     try {
-      const { a, sr } = await say(l.voice, l.text);
+      const { a, sr } = await say(l.voice, l.say || l.text);
       if (!(a.length > sr * 0.12)) throw new Error('áudio vazio');
-      writeWav(`${wav}.part`, a, sr);
+      const padded = new Float32Array(a.length + Math.round(sr * TAIL));
+      padded.set(a);
+      writeWav(`${wav}.part`, padded, sr);
       fs.renameSync(`${wav}.part`, wav);
     } catch (e) {
       console.log('FALHOU', l.who, l.text.slice(0, 60), e.message);
@@ -91,10 +108,11 @@ function collect() {
       fs.copyFileSync(`${src}.mp3`, mp3Of(l));
       const wav = fs.statSync(`${src}.wav`).size;
       const sr = fs.readFileSync(`${src}.wav`).readUInt32LE(24);
-      l.dur = +((wav - 44) / 2 / sr).toFixed(2);
+      l.dur = +((wav - 44) / 2 / sr - TAIL).toFixed(2);
       fs.rmSync(`${src}.wav`);
       fs.rmSync(`${src}.mp3`);
       fs.rmSync(`${src}.wav.lock`, { force: true });
+      if (l.redo && l.set === 'npc') fs.writeFileSync(`${src}.wav.done`, ''); // já regravada
     }
   }
   // índice enxuto dos NPCs: { voz: { hash: duração } }
@@ -128,6 +146,8 @@ fs.mkdirSync(TMP, { recursive: true });
 if (arg('worker')) await worker();
 else if (arg('collect')) collect();
 else {
+  // sobras de uma execução interrompida
+  for (const f of fs.readdirSync(TMP)) if (f.endsWith('.part') || (f.endsWith('.lock') && !fs.existsSync(path.join(TMP, f.slice(0, -5))))) fs.rmSync(path.join(TMP, f));
   const jobs = +arg('jobs', 3);
   await Promise.all(
     Array.from({ length: jobs }, (_, i) =>
@@ -138,7 +158,10 @@ else {
         } catch {
           /* segue na prioridade normal */
         }
-        p.on('exit', ok);
+        p.on('exit', (code) => {
+          if (code) process.exitCode = 1; // um gravador falhou: o que faltou sai na próxima
+          ok();
+        });
       })
     )
   );
